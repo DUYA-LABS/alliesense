@@ -168,6 +168,28 @@ apiRoutes.get('/records/:object', requireUser(), async (c) => {
   return c.json({ fields: o.fields, records: rows, total: num(total?.n) });
 });
 
+// ---------- demo only: edit a Postgres row the way an app would ----------
+
+/** In the demo the embedded Postgres lives inside this process, so the page offers what an app would do: an UPDATE. */
+apiRoutes.patch('/demo/postgres/:object/:id', requireUser('owner'), async (c) => {
+  if (!c.var.deps.config.simulated) throw new HttpError(404, 'Not found');
+  const o = objectOf(c, c.req.param('object'));
+  const { values } = await body(c, z.object({ values: z.record(z.string(), z.string().max(500).nullable()) }));
+  const sets: string[] = [];
+  const args: unknown[] = [c.req.param('id')];
+  for (const [col, v] of Object.entries(values)) {
+    const f = o.fields.find((x) => x.column === col); // only mapped columns, so the name is a known identifier
+    if (!f) throw new HttpError(400, `Unknown column ${col}`);
+    args.push(v === '' ? null : v);
+    sets.push(`${f.column} = $${args.length}`);
+  }
+  if (!sets.length) throw new HttpError(400, 'Nothing to change');
+  if (!/^[0-9a-f-]{36}$/.test(c.req.param('id'))) throw new HttpError(404, 'Not found');
+  const r = await c.var.deps.sql.query(`UPDATE crm.${o.name} SET ${sets.join(', ')} WHERE id = $1 RETURNING id`, args);
+  if (!r.length) throw new HttpError(404, 'Not found');
+  return c.json({ ok: true });
+});
+
 // ---------- the simulated HubSpot (demo only) ----------
 
 const SimProps = z.record(z.string().regex(/^[a-z0-9_]{1,100}$/), z.string().max(500).nullable());

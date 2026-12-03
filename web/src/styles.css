@@ -322,3 +322,51 @@ ol.activity time { margin-left: auto; }
 }
 .page-head select { width: auto; min-width: 180px; }
 .card form.row { flex-direction: row; align-items: flex-end; }
+
+/* ---- Alliesense ---- */
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: var(--space-3); }
+.stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-4); display: flex; flex-direction: column; gap: 2px; color: var(--ink); text-decoration: none; }
+.stat strong { font-size: 1.6rem; line-height: 1.2; }
+.stat-label { font-size: 0.78rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.stat.link-card:hover { border-color: var(--ink-2); }
+.stat.warn { border-left: 3px solid var(--warn); }
+.stat.bad { border-left: 3px solid var(--error); }
+.stat.health-ok { border-left: 3px solid var(--ok); }
+.stat.health-attention { border-left: 3px solid var(--error); }
+.stat.health-off { border-left: 3px solid var(--line-strong); }
+table.simple, table.records { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+table.simple th, table.simple td, table.records th, table.records td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+table.simple th, table.records th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); font-weight: 600; }
+.table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow-x: auto; }
+table.records td { overflow-wrap: anywhere; }
+.runs { list-style: none; margin: 0 0 var(--space-3); padding: 0; }
+.runs li { display: grid; grid-template-columns: 200px 110px 1fr; gap: var(--space-3); padding: var(--space-2) 0; border-top: 1px solid var(--line); }
+.runs li:first-child { border-top: 0; }
+.badge.ok { background: var(--ok-soft); color: var(--ok); }
+.badge.warn { background: var(--warn-soft); color: var(--warn); }
+.badge.bad { background: var(--error-soft); color: var(--error); }
+.badge.muted-badge { background: #eceeed; color: var(--muted); }
+.conflicts, .problems, .hs-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+.conflict-head { display: flex; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; margin-bottom: var(--space-2); }
+dl.sides { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--space-2); margin: 0 0 var(--space-2); }
+dl.sides > div { border: 1px solid var(--line); border-radius: var(--radius); padding: var(--space-2) var(--space-3); min-width: 0; }
+dl.sides > div.won { border-color: var(--accent); background: var(--accent-soft); }
+dl.sides dt { font-size: 0.75rem; font-weight: 600; text-transform: uppercase; color: var(--muted); }
+dl.sides dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.problems li { display: flex; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.problems li:first-child { border-top: 0; }
+.problem-error { margin: var(--space-1) 0; font-family: var(--mono); font-size: 0.82rem; overflow-wrap: anywhere; }
+.hs-row { display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); }
+.hs-edit { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--space-2); }
+.hs-edit .row { grid-column: 1 / -1; }
+
+@media (max-width: 640px) {
+  .runs li { grid-template-columns: 1fr; gap: 0; }
+  dl.sides { grid-template-columns: 1fr; }
+  /* Records become cards on a phone: each cell shows its column name. */
+  table.records thead { display: none; }
+  table.records, table.records tbody, table.records tr, table.records td { display: block; width: 100%; }
+  table.records tr { border-bottom: 1px solid var(--line); padding: var(--space-2) 0; }
+  table.records td { border: 0; padding: 2px var(--space-3); display: flex; gap: var(--space-2); }
+  table.records td::before { content: attr(data-label); min-width: 96px; color: var(--muted); font-size: 0.78rem; text-transform: capitalize; }
+}

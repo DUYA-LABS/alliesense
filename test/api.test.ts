@@ -114,3 +114,16 @@ describe('security', () => {
     expect(testConfig().hubspot).toBeNull();
   });
 });
+
+describe('demo: editing Postgres from the page', () => {
+  it('is an ordinary UPDATE, so the change trigger fires and the push carries it to HubSpot', async () => {
+    const w = await appWorld();
+    const hsId = w.ui.create('contacts', { email: 'ada@acme.com', jobtitle: 'Engineer' });
+    await w.engine.pull();
+    const [row] = await w.q<{ id: string }>('select id from crm.contacts');
+    expect((await w.call('PATCH', `/api/demo/postgres/contacts/${row!.id}`, { values: { job_title: 'CTO' } })).status).toBe(200);
+    await w.engine.push();
+    expect(w.ui.get('contacts', hsId)!.properties.jobtitle).toBe('CTO');
+    expect((await w.call('PATCH', `/api/demo/postgres/contacts/${row!.id}`, { values: { 'job_title = null; --': 'x' } })).status).toBe(400);
+  });
+});
