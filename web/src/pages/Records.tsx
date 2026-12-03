@@ -24,7 +24,9 @@ export function Records() {
   }, [q]);
   const list = useApi<{ fields: Field[]; records: RecordRow[]; total: number }>(`/records/${object}${query ? `?q=${encodeURIComponent(query)}` : ''}`, { pollMs: 5000 });
   const fields = list.data?.fields ?? [];
-  const shown = fields.slice(0, object === 'contacts' ? 4 : 5);
+  // The columns people scan for; other mapped columns are in the table, just not shown here.
+  const PREFERRED: Record<string, string[]> = { contacts: ['first_name', 'last_name', 'email', 'job_title', 'lifecycle_stage'], companies: ['name', 'domain', 'industry', 'city', 'country'] };
+  const shown = PREFERRED[object]!.map((c) => fields.find((f) => f.column === c)).filter((f): f is Field => Boolean(f));
   const { user } = useSession();
   // Demo only: change a row the way your app would (a plain UPDATE), to watch it reach HubSpot.
   const demo = useApi<{ simulated: boolean }>('/status').data?.simulated && user?.role === 'owner';

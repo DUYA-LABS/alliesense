@@ -1,0 +1,15 @@
+services:
+  alliesense:
+    build: .
+    image: alliesense:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3940:3940"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - alliesense-data:/data
+
+volumes:
+  alliesense-data:

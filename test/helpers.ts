@@ -1,5 +1,5 @@
 import { PGlite } from '@electric-sql/pglite';
-import { fromPglite } from '../src/pg/index.js';
+import { connect, fromPglite, type Sql } from '../src/pg/index.js';
 import { loadMapping } from '../src/mapping.js';
 import { setupSchema } from '../src/schema.js';
 import { createHubSpot } from '../src/hubspot/client.js';
@@ -22,7 +22,8 @@ export async function world(opts: { policy?: Policy; propagateDeletes?: boolean;
     sleep: async (ms) => void sleeps.push(ms),
     maxPerTenSeconds: 100_000,
   });
-  const sql = fromPglite(new PGlite());
+  // With TEST_DATABASE_URL (CI), every test runs against a real Postgres server, starting from empty schemas.
+  const sql = process.env.TEST_DATABASE_URL ? await realPostgres(process.env.TEST_DATABASE_URL) : fromPglite(new PGlite());
   const mapping = loadMapping();
   await setupSchema(sql, mapping);
   const engine = createEngine({ sql, hs, mapping, policy: opts.policy ?? 'newest-wins', propagateDeletes: opts.propagateDeletes ?? false, now: clock.now, searchWindow: opts.searchCap });
@@ -73,4 +74,14 @@ export async function appWorld(opts: Parameters<typeof world>[0] = {}) {
   const syncer = createSyncer(w.sql, w.engine, { pushSeconds: 3, pollSeconds: 60, sweepMinutes: 60 });
   const t = await withOwner(testApp({ sql: w.sql, syncer, simulator: w.ui, config: testConfig({ simulated: true, hubspot: { token: 'x', baseUrl: 'http://hubspot.test' } }) }));
   return { ...w, ...t, syncer };
+}
+
+
+let shared: Sql | null = null;
+async function realPostgres(url: string): Promise<Sql> {
+  shared ??= await connect({ databaseUrl: url });
+  await shared.query('DROP SCHEMA IF EXISTS crm CASCADE');
+  await shared.query('DROP SCHEMA IF EXISTS alliesense CASCADE');
+  // Tests close nothing: the one pool lives for the whole run.
+  return { ...shared, close: async () => {} };
 }

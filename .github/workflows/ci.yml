@@ -1,0 +1,52 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Tests (embedded Postgres)
+        run: npm test
+      - run: npm run build
+  real-postgres:
+    # The same tests against a real Postgres server, the way Alliesense runs with DATABASE_URL (or Supabase).
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Tests (Postgres 17)
+        run: npm test
+        env:
+          TEST_DATABASE_URL: postgres://postgres:ci@localhost:5432/postgres
+      - name: alliesense setup against the server
+        run: npm run build && DATABASE_URL=postgres://postgres:ci@localhost:5432/postgres npm run setup
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t alliesense:ci .
+      - name: Container starts the demo and answers health checks
+        run: |
+          docker run -d --name as -p 127.0.0.1:3940:3940 alliesense:ci node --disable-warning=ExperimentalWarning dist/cli.js demo
+          for i in $(seq 1 30); do curl -sf localhost:3940/api/health && exit 0; sleep 2; done
+          docker logs as; exit 1
