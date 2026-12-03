@@ -1,7 +1,7 @@
 import type { Sql, Tx } from '../pg/index.js';
 import { COMPANY_FIELD, normalise, type Mapping, type ObjectDef } from '../mapping.js';
 import { HubSpotError, type HsObject, type HubSpot } from '../hubspot/client.js';
-import { merge, type Policy, type Values } from './merge.js';
+import { merge, type MergeResult, type Policy, type Values } from './merge.js';
 
 export type EngineDeps = {
   sql: Sql;
@@ -11,7 +11,7 @@ export type EngineDeps = {
   /** Off by default: a delete on one side is recorded, not copied (see the design's anti-goals). */
   propagateDeletes: boolean;
   now?: () => number;
-  /** HubSpot search stops after this many results (10,000); a new search starts from the newest change seen. */
+  /** HubSpot search stops after this many results (10,000). */
   searchWindow?: number;
 };
 
@@ -20,21 +20,33 @@ const emptyStats = (): Stats => ({ toPostgres: 0, toHubspot: 0, created: 0, conf
 
 /** A problem a person has to look at; never retried automatically. */
 export class NeedsReview extends Error {}
+/** Raised between steps when this process lost the sync lease, so two processes never write at once. */
+export class LeaseLost extends Error {}
 
 /** How long a create sent to HubSpot may take to appear in its search index before a retry looks for it. */
 const CREATE_SETTLE_MS = 120_000;
-const BACKOFF_S = [60, 300, 1800, 7200];
+/** Waits between retries. The first is longer than CREATE_SETTLE_MS, so a retry after a lost create can look for it. */
+const BACKOFF_S = [150, 600, 1800, 7200];
+/** Property listing the ids merged into a record (HubSpot merges contacts and companies). */
+const MERGED = 'hs_merged_object_ids';
 
-type Row = Record<string, unknown> & { id: string; hubspot_id: string | null; seen: string; local_ms: number; company_hs?: string | null };
+type Row = Record<string, unknown> & { id: string; hubspot_id: string | null; seen: string; local_ms: number; company_id?: string | null; company_hs?: string | null; hubspot_archived_at?: string | null };
+type Companies = Map<string, { id: string; primary: boolean }[]>;
 
 const props = (o: ObjectDef) => o.fields.map((f) => f.property);
-const fieldsOf = (o: ObjectDef) => [...props(o), ...(o.name === 'contacts' ? [COMPANY_FIELD] : [])];
 /** Email and domain compare case-insensitively (HubSpot stores emails in lower case). */
 const norm = (o: ObjectDef, property: string, v: unknown) => {
   const f = o.fields.find((x) => x.property === property);
   const s = normalise(v, f?.type ?? 'text');
   return s && (property === 'email' || property === 'domain') ? s.toLowerCase() : s;
 };
+
+/**
+ * The fields to merge for a row. A contact's company is left out while its company is not in HubSpot yet
+ * (company_id set, company_hs empty): "no company" there would wrongly remove the HubSpot association.
+ */
+const fieldsFor = (o: ObjectDef, row: Row | null) =>
+  [...props(o), ...(o.name === 'contacts' && !(row?.company_id && !row.company_hs) ? [COMPANY_FIELD] : [])];
 
 function pgValues(o: ObjectDef, row: Row): Values {
   const v: Values = {};
@@ -43,10 +55,16 @@ function pgValues(o: ObjectDef, row: Row): Values {
   return v;
 }
 
-function hsValues(o: ObjectDef, rec: HsObject, companies?: Map<string, string[]>): Values {
+/** A contact's company is its primary HubSpot company (or, if none is primary, the lowest id). */
+function companyOf(companies: Companies | undefined, contactId: string): string | null {
+  const list = companies?.get(contactId) ?? [];
+  return list.find((c) => c.primary)?.id ?? [...list].sort((a, b) => Number(a.id) - Number(b.id))[0]?.id ?? null;
+}
+
+function hsValues(o: ObjectDef, rec: HsObject, companies?: Companies): Values {
   const v: Values = {};
   for (const f of o.fields) v[f.property] = norm(o, f.property, rec.properties[f.property]);
-  if (o.name === 'contacts') v[COMPANY_FIELD] = [...(companies?.get(rec.id) ?? [])].sort()[0] ?? null;
+  if (o.name === 'contacts') v[COMPANY_FIELD] = companyOf(companies, rec.id);
   return v;
 }
 
@@ -61,10 +79,15 @@ async function loadRows(sql: Sql | Tx, o: ObjectDef, by: 'id' | 'hubspot_id', ke
 }
 
 const origin = (tx: Tx) => tx.query("SELECT set_config('alliesense.origin', 'hubspot', true)");
+const isoOf = (r: HsObject, o: ObjectDef) => r.properties[o.modifiedProperty] ?? r.updatedAt;
 
 export function createEngine(deps: EngineDeps) {
   const { sql, hs, mapping } = deps;
   const now = deps.now ?? Date.now;
+  let stop: () => boolean = () => false;
+  const guard = () => {
+    if (stop()) throw new LeaseLost('Stopped: another Alliesense process took over the sync');
+  };
 
   async function saveBase(tx: Sql | Tx, o: ObjectDef, rowId: string, hubspotId: string, vals: Values) {
     await tx.query(
@@ -74,58 +97,74 @@ export function createEngine(deps: EngineDeps) {
     );
   }
 
+  async function saveConflicts(tx: Sql | Tx, o: ObjectDef, rowId: string, hubspotId: string, conflicts: MergeResult['conflicts']) {
+    for (const c of conflicts) {
+      await tx.query(
+        'INSERT INTO alliesense.conflicts (object, row_id, hubspot_id, field, base_value, postgres_value, hubspot_value, winner, policy) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
+        [o.name, rowId, hubspotId, c.field, c.base, c.postgres, c.hubspot, c.winner, deps.policy],
+      );
+    }
+  }
+
+  /**
+   * Records a failure. Failures on a row are retried by push (outbox) and pull (due failures); failures on a
+   * HubSpot record with no row yet are retried by pull. Rejected data and review cases wait for a person.
+   */
   async function recordFailure(o: ObjectDef, rowId: string | null, hubspotId: string | null, e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
-    // Rejected data (bad email, unknown property) and review cases need a person; everything else is retried.
     const park = e instanceof NeedsReview || (e instanceof HubSpotError && e.status >= 400 && e.status < 500 && e.status !== 429);
-    if (!rowId) {
-      await sql.query('INSERT INTO alliesense.failures (object, hubspot_id, error, status) VALUES ($1, $2, $3, $4)', [o.name, hubspotId, message.slice(0, 1000), park ? 'parked' : 'retrying']);
-      return;
-    }
-    const cur = await sql.query<{ attempts: number }>("SELECT attempts FROM alliesense.failures WHERE object = $1 AND row_id = $2 AND status != 'resolved'", [o.name, rowId]);
+    const key = rowId ? 'row_id = $2' : 'row_id IS NULL AND hubspot_id = $2';
+    const cur = await sql.query<{ id: string; attempts: number }>(`SELECT id::text, attempts FROM alliesense.failures WHERE object = $1 AND ${key} AND status != 'resolved'`, [o.name, rowId ?? hubspotId]);
     const attempts = (cur[0]?.attempts ?? 0) + 1;
     const wait = BACKOFF_S[attempts - 1];
     const status = park || wait === undefined ? 'parked' : 'retrying';
     const next = status === 'retrying' ? new Date(now() + wait! * 1000).toISOString() : null;
     if (cur.length) {
-      await sql.query("UPDATE alliesense.failures SET attempts = $3, error = $4, status = $5, next_attempt_at = $6, last_at = clock_timestamp(), hubspot_id = coalesce($7, hubspot_id) WHERE object = $1 AND row_id = $2 AND status != 'resolved'", [o.name, rowId, attempts, message.slice(0, 1000), status, next, hubspotId]);
+      await sql.query("UPDATE alliesense.failures SET attempts = $2, error = $3, status = $4, next_attempt_at = $5, last_at = clock_timestamp(), hubspot_id = coalesce($6, hubspot_id) WHERE id = $1", [cur[0]!.id, attempts, message.slice(0, 1000), status, next, hubspotId]);
     } else {
       await sql.query('INSERT INTO alliesense.failures (object, row_id, hubspot_id, error, status, next_attempt_at) VALUES ($1, $2, $3, $4, $5, $6)', [o.name, rowId, hubspotId, message.slice(0, 1000), status, next]);
     }
   }
 
-  const resolveFailures = (o: ObjectDef, rowIds: string[]) =>
-    rowIds.length ? sql.query("UPDATE alliesense.failures SET status = 'resolved', last_at = clock_timestamp() WHERE object = $1 AND row_id::text = ANY($2::text[]) AND status != 'resolved'", [o.name, rowIds]) : Promise.resolve([]);
+  async function resolveFailure(o: ObjectDef, rowId: string | null, hubspotId: string | null) {
+    if (rowId) await sql.query("UPDATE alliesense.failures SET status = 'resolved', last_at = clock_timestamp() WHERE object = $1 AND row_id = $2 AND status != 'resolved'", [o.name, rowId]);
+    if (hubspotId) await sql.query("UPDATE alliesense.failures SET status = 'resolved', last_at = clock_timestamp() WHERE object = $1 AND row_id IS NULL AND hubspot_id = $2 AND status != 'resolved'", [o.name, hubspotId]);
+  }
 
   /** Writes values to a Postgres row (as Alliesense, so the triggers do not echo it), only if nobody changed it since it was read. */
   async function writePostgres(tx: Tx, o: ObjectDef, row: Row, vals: Values): Promise<boolean> {
     const sets: string[] = [];
     const args: unknown[] = [row.id, row.seen];
     for (const [p, v] of Object.entries(vals)) {
-      if (p === COMPANY_FIELD) {
-        args.push(v);
-        sets.push(`company_id = (SELECT id FROM crm.companies WHERE hubspot_id = $${args.length})`);
-      } else {
-        args.push(v);
-        sets.push(`${o.fields.find((f) => f.property === p)!.column} = $${args.length}`);
-      }
+      args.push(v);
+      if (p === COMPANY_FIELD) sets.push(`company_id = (SELECT id FROM crm.companies WHERE hubspot_id = $${args.length})`);
+      else sets.push(`${o.fields.find((f) => f.property === p)!.column} = $${args.length}`);
     }
+    // The record exists in HubSpot (we just read it), so it is not archived any more.
+    if (row.hubspot_archived_at) sets.push('hubspot_archived_at = NULL');
     if (!sets.length) return true;
-    const r = await tx.query(`UPDATE crm.${o.name} SET ${sets.join(', ')}, hubspot_archived_at = NULL WHERE id = $1 AND updated_at = $2::timestamptz RETURNING id`, args);
+    const r = await tx.query(`UPDATE crm.${o.name} SET ${sets.join(', ')} WHERE id = $1 AND updated_at = $2::timestamptz RETURNING id`, args);
     return r.length === 1;
   }
 
-  /** Applies a company change for a contact in HubSpot (the association is the "field"). */
+  /** Makes `to` the contact's primary company in HubSpot, adding before removing so a failure never leaves it with none. */
   async function writeCompanyAssociation(contactHsId: string, from: string | null, to: string | null) {
+    if (to && to !== from) await hs.associateCompany(contactHsId, to);
     if (from && from !== to) await hs.unassociateCompany(contactHsId, from);
-    if (to && from !== to) await hs.associateCompany(contactHsId, to);
   }
 
   /** Merges one linked pair and writes each side what it is missing. */
-  async function mergePair(o: ObjectDef, row: Row, rec: HsObject, base: Values | null, companies: Map<string, string[]> | undefined, stats: Stats) {
+  async function mergePair(o: ObjectDef, row: Row, rec: HsObject, base: Values | null, companies: Companies | undefined, stats: Stats) {
+    const fields = fieldsFor(o, row);
     const p = pgValues(o, row);
     const h = hsValues(o, rec, companies);
-    const m = merge(fieldsOf(o), base, p, h, deps.policy, { postgres: Number(row.local_ms), hubspot: Date.parse(rec.updatedAt) });
+    let m = merge(fields, base, p, h, deps.policy, { postgres: Number(row.local_ms), hubspot: Date.parse(rec.updatedAt) });
+    // "Newest wins" per field: ask HubSpot when each conflicting field really changed, not when the record did
+    // (workflows and other activity bump the record's time).
+    if (deps.policy === 'newest-wins' && m.conflicts.some((c) => c.field !== COMPANY_FIELD)) {
+      const times = await hs.propertyTimes(o.hubspotType, rec.id, m.conflicts.map((c) => c.field).filter((f) => f !== COMPANY_FIELD));
+      m = merge(fields, base, p, h, deps.policy, { postgres: Number(row.local_ms), hubspot: { ...Object.fromEntries(fields.map((f) => [f, Date.parse(rec.updatedAt)])), ...times } });
+    }
 
     // A contact's company that is not in Postgres yet cannot be linked there: leave it for a later round.
     if (o.name === 'contacts' && m.toPostgres[COMPANY_FIELD]) {
@@ -136,48 +175,50 @@ export function createEngine(deps: EngineDeps) {
       }
     }
 
-    // HubSpot first; each field it accepts becomes part of the base at once, so a failure later never turns
-    // our own write into a false conflict.
+    // HubSpot first. Each accepted field joins the base at once, and conflicts Postgres won are recorded in the
+    // same step, so a later failure can neither turn our own write into a false conflict nor lose the record of
+    // the HubSpot value that was replaced.
     const toHs = { ...m.toHubspot };
     const company = COMPANY_FIELD in toHs;
     delete toHs[COMPANY_FIELD];
+    const pgWon = m.conflicts.filter((c) => c.winner === 'postgres');
     if (Object.keys(toHs).length) {
       await hs.update(o.hubspotType, rec.id, Object.fromEntries(Object.entries(toHs).map(([k, v]) => [k, v ?? ''])));
-      await saveBase(sql, o, row.id, rec.id, toHs);
     }
-    if (company) {
-      await writeCompanyAssociation(rec.id, h[COMPANY_FIELD] ?? null, m.toHubspot[COMPANY_FIELD] ?? null);
-      await saveBase(sql, o, row.id, rec.id, { [COMPANY_FIELD]: m.toHubspot[COMPANY_FIELD] ?? null });
+    if (company) await writeCompanyAssociation(rec.id, h[COMPANY_FIELD] ?? null, m.toHubspot[COMPANY_FIELD] ?? null);
+    if (Object.keys(m.toHubspot).length) {
+      await sql.transaction(async (tx) => {
+        await saveBase(tx, o, row.id, rec.id, m.toHubspot);
+        await saveConflicts(tx, o, row.id, rec.id, pgWon);
+      });
+      stats.toHubspot++;
+      stats.conflicts += pgWon.length;
     }
-    if (Object.keys(m.toHubspot).length) stats.toHubspot++;
 
+    const hsWon = m.conflicts.filter((c) => c.winner === 'hubspot');
     const applied = await sql.transaction(async (tx) => {
       await origin(tx);
       if (!(await writePostgres(tx, o, row, m.toPostgres))) return false; // changed meanwhile: next round
       await saveBase(tx, o, row.id, rec.id, m.agreed);
-      for (const c of m.conflicts) {
-        await tx.query(
-          'INSERT INTO alliesense.conflicts (object, row_id, hubspot_id, field, base_value, postgres_value, hubspot_value, winner, policy) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)',
-          [o.name, row.id, rec.id, c.field, c.base, c.postgres, c.hubspot, c.winner, deps.policy],
-        );
-      }
+      await saveConflicts(tx, o, row.id, rec.id, hsWon);
       return true;
     });
     if (applied) {
       if (Object.keys(m.toPostgres).length) stats.toPostgres++;
-      stats.conflicts += m.conflicts.length;
+      stats.conflicts += hsWon.length;
     }
+    // Otherwise the app changed the row while we worked: its own outbox entry brings it back on the next push.
   }
 
   /** Links a Postgres row to an existing HubSpot record, then merges them (no base yet). */
-  async function link(o: ObjectDef, row: Row, rec: HsObject, companies: Map<string, string[]> | undefined, stats: Stats) {
+  async function link(o: ObjectDef, row: Row, rec: HsObject, companies: Companies | undefined, stats: Stats) {
     await sql.transaction(async (tx) => {
       await origin(tx);
       await tx.query(`UPDATE crm.${o.name} SET hubspot_id = $2 WHERE id = $1 AND hubspot_id IS NULL`, [row.id, rec.id]);
       await tx.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, row.id]);
     });
     const [fresh] = await loadRows(sql, o, 'id', [row.id]);
-    if (fresh?.hubspot_id !== rec.id) throw new Error(`Row ${row.id} is already linked to another HubSpot record`);
+    if (fresh?.hubspot_id !== rec.id) throw new NeedsReview(`Row ${row.id} is already linked to another HubSpot record`);
     const cmap = o.name === 'contacts' ? (companies?.has(rec.id) ? companies : await hs.contactCompanies([rec.id])) : undefined;
     await mergePair(o, fresh, rec, null, cmap, stats);
   }
@@ -188,14 +229,21 @@ export function createEngine(deps: EngineDeps) {
     const key = p[o.matchProperty];
     const [pending] = await sql.query<{ started_ms: number }>('SELECT (extract(epoch FROM started_at) * 1000)::float8 AS started_ms FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, row.id]);
     if (pending) {
-      if (!key) throw new NeedsReview(`A create was sent to HubSpot but not confirmed, and this record has no ${o.matchProperty} to look it up by. Check HubSpot for it, then retry.`);
-      if (now() - pending.started_ms < CREATE_SETTLE_MS) return; // let HubSpot's search catch up before checking
+      if (!key) throw new NeedsReview(`A create was sent to HubSpot but not confirmed, and this record has no ${o.matchProperty} to look it up by. Check HubSpot for it; Retry then creates it if it is not there.`);
+      // Too early to trust HubSpot's search: stay in the retry queue (never "done") until it has caught up.
+      if (now() - pending.started_ms < CREATE_SETTLE_MS) throw new Error('Waiting for HubSpot to confirm an earlier create of this record');
     }
     if (key) {
       const found = await hs.findBy(o.hubspotType, o.matchProperty, key, props(o));
       if (found) return link(o, row, found, undefined, stats);
     }
-    await sql.query('INSERT INTO alliesense.pending_create (object, row_id, started_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [o.name, row.id, new Date(now()).toISOString()]);
+    if (!pending) {
+      // Only the process that claims the marker creates; anyone else backs off.
+      const claimed = await sql.query('INSERT INTO alliesense.pending_create (object, row_id, started_at) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING row_id', [o.name, row.id, new Date(now()).toISOString()]);
+      if (!claimed.length) throw new Error('Another sync is creating this record');
+    } else {
+      await sql.query('UPDATE alliesense.pending_create SET started_at = $3 WHERE object = $1 AND row_id = $2', [o.name, row.id, new Date(now()).toISOString()]);
+    }
     const send = Object.fromEntries(o.fields.map((f) => [f.property, p[f.property]]).filter(([, v]) => v !== null)) as Record<string, string>;
     let rec: HsObject;
     try {
@@ -207,23 +255,28 @@ export function createEngine(deps: EngineDeps) {
         if (existing && key && norm(o, o.matchProperty, existing.properties[o.matchProperty]) === key) return link(o, row, existing, undefined, stats);
       }
       if (e instanceof HubSpotError && !e.unknownOutcome) await sql.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, row.id]);
-      throw e; // unknown outcome keeps the pending marker, so the retry looks before creating
+      throw e; // unknown outcome keeps the marker, so the retry looks before creating
     }
-    const company = o.name === 'contacts' ? (p[COMPANY_FIELD] ?? null) : null;
-    if (company) await hs.associateCompany(rec.id, company);
+    const company = o.name === 'contacts' && fieldsFor(o, row).includes(COMPANY_FIELD) ? (p[COMPANY_FIELD] ?? null) : null;
     await sql.transaction(async (tx) => {
       await origin(tx);
       const r = await tx.query(`UPDATE crm.${o.name} SET hubspot_id = $2 WHERE id = $1 AND hubspot_id IS NULL RETURNING id`, [row.id, rec.id]);
       await tx.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, row.id]);
-      if (r.length) await saveBase(tx, o, row.id, rec.id, { ...Object.fromEntries(o.fields.map((f) => [f.property, p[f.property] ?? null])), ...(o.name === 'contacts' ? { [COMPANY_FIELD]: company } : {}) });
+      if (r.length) await saveBase(tx, o, row.id, rec.id, { ...Object.fromEntries(o.fields.map((f) => [f.property, p[f.property] ?? null])), ...(o.name === 'contacts' ? { [COMPANY_FIELD]: null } : {}) });
     });
     stats.created++;
+    // The company goes on as an ordinary change (base says "none"), so a failure here is retried like any other.
+    if (company) {
+      await hs.associateCompany(rec.id, company);
+      await saveBase(sql, o, row.id, rec.id, { [COMPANY_FIELD]: company });
+    }
   }
 
   /** A HubSpot record with no Postgres row: link to an unlinked row with the same email/domain, or insert one. */
-  async function importRecord(o: ObjectDef, rec: HsObject, companies: Map<string, string[]> | undefined, stats: Stats) {
-    const tomb = await sql.query("SELECT 1 FROM alliesense.deletions WHERE object = $1 AND hubspot_id = $2 AND side = 'postgres' AND NOT propagated AND cleared_at IS NULL", [o.name, rec.id]);
-    if (tomb.length) return; // deleted in Postgres on purpose; shown on the page, can be brought back there
+  async function importRecord(o: ObjectDef, rec: HsObject, companies: Companies | undefined, stats: Stats) {
+    // Deleted in Postgres on purpose (the trigger writes this the moment the row is deleted): not imported again.
+    const tomb = await sql.query("SELECT 1 FROM alliesense.deletions WHERE object = $1 AND hubspot_id = $2 AND side = 'postgres' AND cleared_at IS NULL", [o.name, rec.id]);
+    if (tomb.length) return;
     const h = hsValues(o, rec, companies);
     const key = h[o.matchProperty];
     const col = o.fields.find((f) => f.property === o.matchProperty)!.column;
@@ -243,7 +296,7 @@ export function createEngine(deps: EngineDeps) {
         args.push(h[COMPANY_FIELD]);
         companySql = `, (SELECT id FROM crm.companies WHERE hubspot_id = $${args.length})`;
       }
-      const r = await tx.query<{ id: string }>(
+      const r = await tx.query<{ id: string; has_company: boolean }>(
         `INSERT INTO crm.${o.name} (hubspot_id, ${cols.join(', ')}${o.name === 'contacts' ? ', company_id' : ''})
          VALUES ($1, ${cols.map((_, i) => `$${i + 2}`).join(', ')}${companySql})
          ON CONFLICT (hubspot_id) DO NOTHING RETURNING id::text, ${o.name === 'contacts' ? 'company_id IS NOT NULL' : 'true'} AS has_company`,
@@ -252,7 +305,7 @@ export function createEngine(deps: EngineDeps) {
       if (!r.length) return;
       const agreed = { ...h };
       // A company not in Postgres yet is left out of the base, so a later round links it.
-      if (o.name === 'contacts' && !(r[0] as unknown as { has_company: boolean }).has_company) agreed[COMPANY_FIELD] = null;
+      if (o.name === 'contacts' && !r[0]!.has_company) agreed[COMPANY_FIELD] = null;
       await saveBase(tx, o, r[0]!.id, rec.id, agreed);
       stats.toPostgres++;
     });
@@ -273,18 +326,37 @@ export function createEngine(deps: EngineDeps) {
     });
   }
 
+  /** HubSpot merged the linked record into another: follow it to the survivor (or ask a person if that is taken). */
+  async function followMerge(o: ObjectDef, row: Row, survivor: HsObject, base: Values | null, companies: Companies | undefined, stats: Stats) {
+    const taken = await sql.query('SELECT 1 FROM crm.' + o.name + ' WHERE hubspot_id = $1', [survivor.id]);
+    if (taken.length) throw new NeedsReview(`HubSpot merged record ${row.hubspot_id} into ${survivor.id}, which is linked to another row. Merge or delete one of the two rows.`);
+    await sql.transaction(async (tx) => {
+      await origin(tx);
+      await tx.query(`UPDATE crm.${o.name} SET hubspot_id = $2 WHERE id = $1`, [row.id, survivor.id]);
+      await tx.query('UPDATE alliesense.base SET hubspot_id = $3 WHERE object = $1 AND row_id = $2', [o.name, row.id, survivor.id]);
+    });
+    const [fresh] = await loadRows(sql, o, 'id', [row.id]);
+    const cmap = o.name === 'contacts' && !companies?.has(survivor.id) ? await hs.contactCompanies([survivor.id]) : companies;
+    await mergePair(o, fresh!, survivor, base, cmap, stats);
+  }
+
   /**
    * Brings Postgres rows and HubSpot records into agreement. Pull, push and the periodic sweep all come through
    * here, so every path reads HubSpot's current values before writing to it.
    * Returns the ids of rows that failed (left for a retry).
    */
   async function reconcile(o: ObjectDef, input: { rowIds?: string[]; hubspotIds?: string[] }, stats: Stats): Promise<Set<string>> {
+    guard();
     const failed = new Set<string>();
     const rows = [...(await loadRows(sql, o, 'id', input.rowIds ?? [])), ...(await loadRows(sql, o, 'hubspot_id', input.hubspotIds ?? []))];
     const byId = new Map(rows.map((r) => [r.id, r]));
-    const byHs = new Map(rows.filter((r) => r.hubspot_id).map((r) => [r.hubspot_id!, r]));
+    const byHs = new Map([...byId.values()].filter((r) => r.hubspot_id).map((r) => [r.hubspot_id!, r]));
     const hsIds = [...new Set([...byHs.keys(), ...(input.hubspotIds ?? [])])];
-    const recs = new Map((await hs.batchRead(o.hubspotType, hsIds, props(o))).map((r) => [r.id, r]));
+    const read = await hs.batchRead(o.hubspotType, hsIds, [...props(o), MERGED]);
+    const recs = new Map(read.map((r) => [r.id, r]));
+    // A merged-away id comes back as the survivor, which lists it in hs_merged_object_ids.
+    const mergedInto = new Map<string, HsObject>();
+    for (const r of read) for (const old of (r.properties[MERGED] ?? '').split(';').filter(Boolean)) if (!recs.has(old)) mergedInto.set(old, r);
     const companies = o.name === 'contacts' && recs.size ? await hs.contactCompanies([...recs.keys()]) : undefined;
     const bases = new Map(
       (await sql.query<{ row_id: string; vals: Values | string }>('SELECT row_id::text, vals FROM alliesense.base WHERE object = $1 AND row_id::text = ANY($2::text[])', [o.name, [...byId.keys()]])).map((b) => [
@@ -296,8 +368,9 @@ export function createEngine(deps: EngineDeps) {
     const attempt = async (rowId: string | null, hubspotId: string | null, fn: () => Promise<unknown>) => {
       try {
         await fn();
-        if (rowId) await resolveFailures(o, [rowId]);
+        await resolveFailure(o, rowId, hubspotId);
       } catch (e) {
+        if (e instanceof LeaseLost) throw e;
         stats.failed++;
         if (rowId) failed.add(rowId);
         await recordFailure(o, rowId, hubspotId, e);
@@ -308,11 +381,13 @@ export function createEngine(deps: EngineDeps) {
       if (!row.hubspot_id) await attempt(row.id, null, () => createOrLink(o, row, stats));
     }
     for (const id of hsIds) {
+      guard();
       const row = byHs.get(id) ?? null;
       const rec = recs.get(id);
       await attempt(row?.id ?? null, id, async () => {
         if (rec && row) return mergePair(o, row, rec, bases.get(row.id) ?? null, companies, stats);
         if (rec) return importRecord(o, rec, companies, stats);
+        if (row && mergedInto.has(id)) return followMerge(o, row, mergedInto.get(id)!, bases.get(row.id) ?? null, companies, stats);
         if (row) {
           const state = await hs.state(o.hubspotType, id);
           if (state !== 'live') return hubspotGone(o, row);
@@ -322,53 +397,48 @@ export function createEngine(deps: EngineDeps) {
     return failed;
   }
 
-  /** HubSpot -> Postgres: everything changed since the cursor (with a 2-minute overlap), then archived records. */
+  /**
+   * HubSpot -> Postgres. Pages by time, not by offset: after each page a new search starts at the page's newest
+   * change, so records that move to the end while we work (our own updates, salespeople editing) are never
+   * skipped. Ids already handled in this pull are not handled twice. Failed records are retried when due.
+   */
   async function pull(stats: Stats) {
+    const nowIso = new Date(now()).toISOString();
     for (const o of mapping) {
-      const [cur] = await sql.query<{ since: string | null; archived_since: string | null }>('SELECT since::text, archived_since::text FROM alliesense.cursors WHERE object = $1', [o.name]);
-      const start = cur?.since ? new Date(Date.parse(cur.since) - 120_000).toISOString() : '1970-01-01T00:00:00.000Z';
-      let since = start;
-      let after: string | undefined;
+      // Retries that are due: rows and HubSpot records that failed earlier.
+      const due = await sql.query<{ row_id: string | null; hubspot_id: string | null }>(
+        "SELECT row_id::text, hubspot_id FROM alliesense.failures WHERE object = $1 AND status = 'retrying' AND next_attempt_at <= $2::timestamptz LIMIT 200",
+        [o.name, nowIso],
+      );
+      if (due.length) {
+        await reconcile(o, { rowIds: due.flatMap((d) => (d.row_id ? [d.row_id] : [])), hubspotIds: due.flatMap((d) => (!d.row_id && d.hubspot_id ? [d.hubspot_id] : [])) }, stats);
+      }
+
+      const [cur] = await sql.query<{ since: string | null }>('SELECT since::text FROM alliesense.cursors WHERE object = $1', [o.name]);
+      let since = cur?.since ? new Date(Date.parse(cur.since) - 120_000).toISOString() : '1970-01-01T00:00:00.000Z';
       let newest = cur?.since ? Date.parse(cur.since) : 0;
-      for (let pages = 0; pages < 10_000; pages++) {
+      const handled = new Set<string>();
+      let after: string | undefined;
+      for (let pages = 0; pages < 100_000; pages++) {
+        guard();
         const page = await hs.searchModified(o.hubspotType, o.modifiedProperty, since, props(o), after);
-        if (page.results.length) await reconcile(o, { hubspotIds: page.results.map((r) => r.id) }, stats);
-        for (const r of page.results) newest = Math.max(newest, Date.parse(r.updatedAt));
+        const fresh = page.results.filter((r) => !handled.has(r.id));
+        if (fresh.length) await reconcile(o, { hubspotIds: fresh.map((r) => r.id) }, stats);
+        for (const r of fresh) handled.add(r.id);
+        const pageNewest = Math.max(0, ...page.results.map((r) => Date.parse(isoOf(r, o))).filter(Number.isFinite));
+        newest = Math.max(newest, pageNewest);
         const next = page.paging?.next?.after;
         if (!next) break;
-        if (Number(next) + 100 > (deps.searchWindow ?? 10_000)) {
-          // HubSpot search stops at 10,000 results: start a new search from the newest change seen.
-          since = new Date(newest).toISOString();
+        if (pageNewest > Date.parse(since)) {
+          since = new Date(pageNewest).toISOString(); // restart from the newest change seen (GTE: ties come again, skipped above)
           after = undefined;
-        } else after = next;
-      }
-      // Archived records (only linked ones matter).
-      let archivedNewest = cur?.archived_since ? Date.parse(cur.archived_since) : 0;
-      let aAfter: string | undefined;
-      const gone: string[] = [];
-      for (let pages = 0; pages < 100; pages++) {
-        const page = await hs.listArchived(o.hubspotType, aAfter);
-        for (const r of page.results) {
-          const at = Date.parse(r.archivedAt ?? r.updatedAt);
-          if (at > archivedNewest - 120_000) gone.push(r.id);
-          archivedNewest = Math.max(archivedNewest, at);
-        }
-        aAfter = page.paging?.next?.after;
-        if (!aAfter) break;
-      }
-      if (gone.length) {
-        for (const row of await loadRows(sql, o, 'hubspot_id', gone)) {
-          try {
-            await hubspotGone(o, row);
-          } catch (e) {
-            await recordFailure(o, row.id, row.hubspot_id, e);
-          }
-        }
+        } else if (Number(next) + 100 <= (deps.searchWindow ?? 10_000)) {
+          after = next; // a whole page shares one timestamp: step through the ties by offset
+        } else break; // more than the search window of records with one timestamp; the sweep covers the rest
       }
       await sql.query(
-        `INSERT INTO alliesense.cursors (object, since, archived_since) VALUES ($1, $2, $3)
-         ON CONFLICT (object) DO UPDATE SET since = EXCLUDED.since, archived_since = EXCLUDED.archived_since`,
-        [o.name, newest ? new Date(newest).toISOString() : null, archivedNewest ? new Date(archivedNewest).toISOString() : null],
+        `INSERT INTO alliesense.cursors (object, since) VALUES ($1, $2) ON CONFLICT (object) DO UPDATE SET since = EXCLUDED.since`,
+        [o.name, newest ? new Date(newest).toISOString() : null],
       );
     }
   }
@@ -388,6 +458,7 @@ export function createEngine(deps: EngineDeps) {
       [new Date(now()).toISOString()],
     );
     for (const o of mapping) {
+      guard();
       const mine = work.filter((w) => w.object === o.name);
       if (!mine.length) continue;
       const existing = new Set((await loadRows(sql, o, 'id', mine.map((w) => w.row_id))).map((r) => r.id));
@@ -395,12 +466,14 @@ export function createEngine(deps: EngineDeps) {
       const failed = new Set<string>();
       for (const d of deleted) {
         try {
-          if (d.hubspot_id && deps.propagateDeletes) await hs.archive(o.hubspotType, d.hubspot_id);
-          if (d.hubspot_id) {
-            await sql.query("INSERT INTO alliesense.deletions (object, row_id, hubspot_id, side, propagated) VALUES ($1, $2, $3, 'postgres', $4)", [o.name, d.row_id, d.hubspot_id, deps.propagateDeletes]);
+          // The trigger already recorded the deletion (and its tombstone); here it is copied if asked for.
+          if (d.hubspot_id && deps.propagateDeletes) {
+            await hs.archive(o.hubspotType, d.hubspot_id);
+            await sql.query("UPDATE alliesense.deletions SET propagated = true WHERE object = $1 AND row_id = $2 AND side = 'postgres'", [o.name, d.row_id]);
           }
           await sql.query('DELETE FROM alliesense.base WHERE object = $1 AND row_id = $2', [o.name, d.row_id]);
           await sql.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, d.row_id]);
+          await resolveFailure(o, d.row_id, null);
         } catch (e) {
           failed.add(d.row_id);
           stats.failed++;
@@ -416,11 +489,15 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
-  /** Safety net: reconciles every linked record, catching anything polling cannot see (e.g. association-only changes). */
+  /**
+   * Safety net: reconciles every linked record. This catches what polling cannot see: association-only changes,
+   * archived and merged records, and anything a pull missed.
+   */
   async function sweep(stats: Stats) {
     for (const o of mapping) {
       let last = '00000000-0000-0000-0000-000000000000';
       for (;;) {
+        guard();
         const ids = await sql.query<{ id: string }>(`SELECT id::text FROM crm.${o.name} WHERE hubspot_id IS NOT NULL AND id > $1::uuid ORDER BY id LIMIT 100`, [last]);
         if (!ids.length) break;
         await reconcile(o, { rowIds: ids.map((r) => r.id) }, stats);
@@ -429,7 +506,8 @@ export function createEngine(deps: EngineDeps) {
     }
   }
 
-  async function run(kind: 'pull' | 'push' | 'sweep'): Promise<Stats> {
+  async function run(kind: 'pull' | 'push' | 'sweep', shouldStop?: () => boolean): Promise<Stats> {
+    stop = shouldStop ?? (() => false);
     const stats = emptyStats();
     const [r] = await sql.query<{ id: string }>('INSERT INTO alliesense.runs (kind) VALUES ($1) RETURNING id::text', [kind]);
     let error: string | null = null;
@@ -441,6 +519,7 @@ export function createEngine(deps: EngineDeps) {
       error = e instanceof Error ? e.message : String(e);
       throw e;
     } finally {
+      stop = () => false;
       await sql.query(
         'UPDATE alliesense.runs SET finished_at = clock_timestamp(), to_postgres = $2, to_hubspot = $3, created = $4, conflicts = $5, error = $6 WHERE id = $1',
         [r!.id, stats.toPostgres, stats.toHubspot, stats.created, stats.conflicts, error],
@@ -449,7 +528,15 @@ export function createEngine(deps: EngineDeps) {
     return stats;
   }
 
-  return { run, reconcile, pull: () => run('pull'), push: () => run('push'), sweep: () => run('sweep') };
+  /** Reconciles one HubSpot record now (used when a deletion is brought back). */
+  async function reconcileHubspot(object: string, hubspotId: string): Promise<Stats> {
+    const o = mapping.find((m) => m.name === object);
+    const stats = emptyStats();
+    if (o) await reconcile(o, { hubspotIds: [hubspotId] }, stats);
+    return stats;
+  }
+
+  return { run, reconcile, reconcileHubspot, pull: () => run('pull'), push: () => run('push'), sweep: () => run('sweep') };
 }
 
 export type Engine = ReturnType<typeof createEngine>;

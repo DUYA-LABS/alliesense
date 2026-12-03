@@ -21,7 +21,7 @@ export class HubSpotError extends Error {
   }
 }
 
-export type HubSpotOptions = { baseUrl: string; token: string; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; timeoutMs?: number; maxPerTenSeconds?: number };
+export type HubSpotOptions = { baseUrl: string; token: string; fetch?: typeof fetch; sleep?: (ms: number) => Promise<void>; timeoutMs?: number; maxPerTenSeconds?: number; maxSearchesPerSecond?: number };
 
 export function createHubSpot(opts: HubSpotOptions) {
   const doFetch = opts.fetch ?? fetch;
@@ -31,16 +31,21 @@ export function createHubSpot(opts: HubSpotOptions) {
   const sent: number[] = [];
   let calls = 0;
 
-  /** Spaces requests so no 10-second window holds more than the limit. */
-  async function pace() {
+  const searches: number[] = [];
+  /** Spaces requests so no 10-second window holds more than the limit (and searches stay under ~4 per second). */
+  async function pace(search: boolean) {
     for (;;) {
       const now = Date.now();
       while (sent.length && now - sent[0]! >= 10_000) sent.shift();
-      if (sent.length < limit) {
+      while (searches.length && now - searches[0]! >= 1000) searches.shift();
+      if (sent.length < limit && (!search || searches.length < (opts.maxSearchesPerSecond ?? 4))) {
         sent.push(now);
+        if (search) searches.push(now);
         return;
       }
-      await sleep(10_000 - (now - sent[0]!) + 5);
+      const waitAll = sent.length >= limit ? 10_000 - (now - sent[0]!) : 0;
+      const waitSearch = search && searches.length ? 1000 - (now - searches[0]!) : 0;
+      await sleep(Math.max(waitAll, waitSearch, 1) + 5);
     }
   }
 
@@ -51,7 +56,7 @@ export function createHubSpot(opts: HubSpotOptions) {
   async function call<T>(method: string, path: string, body: unknown, safeToRepeat: boolean): Promise<T> {
     const waits = [1000, 3000, 8000, 20000];
     for (let attempt = 0; ; attempt++) {
-      await pace();
+      await pace(path.endsWith('/search'));
       calls++;
       let res: Response;
       try {
@@ -173,19 +178,40 @@ export function createHubSpot(opts: HubSpotOptions) {
       return call<Page>('GET', `/crm/v3/objects/${type}?${q}`, undefined, true);
     },
 
-    /** contact id -> company ids (v4 associations). */
-    async contactCompanies(contactIds: string[]): Promise<Map<string, string[]>> {
-      const out = new Map<string, string[]>();
+    /**
+     * contact id -> its companies (v4 associations), each marked primary or not. HubSpot's primary
+     * contact-to-company association is HUBSPOT_DEFINED type 1; any other association is not primary.
+     */
+    async contactCompanies(contactIds: string[]): Promise<Map<string, { id: string; primary: boolean }[]>> {
+      const out = new Map<string, { id: string; primary: boolean }[]>();
       for (let i = 0; i < contactIds.length; i += 100) {
-        const r = await call<{ results: { from: { id: string }; to: { toObjectId: number | string }[] }[] }>(
+        const r = await call<{ results: { from: { id: string }; to: { toObjectId: number | string; associationTypes?: { category: string; typeId: number }[] }[] }[] }>(
           'POST', '/crm/v4/associations/contacts/companies/batch/read', { inputs: contactIds.slice(i, i + 100).map((id) => ({ id })) }, true);
-        for (const row of r.results) out.set(String(row.from.id), row.to.map((t) => String(t.toObjectId)));
+        for (const row of r.results) {
+          out.set(String(row.from.id), row.to.map((t) => ({ id: String(t.toObjectId), primary: (t.associationTypes ?? []).some((a) => a.category === 'HUBSPOT_DEFINED' && a.typeId === 1) })));
+        }
       }
       return out;
     },
 
+    /** Associates the company and makes it the contact's primary company (HubSpot keeps one primary). */
     associateCompany(contactId: string, companyId: string) {
-      return call<unknown>('PUT', `/crm/v4/objects/contacts/${encodeURIComponent(contactId)}/associations/default/companies/${encodeURIComponent(companyId)}`, undefined, true);
+      return call<unknown>('PUT', `/crm/v4/objects/contacts/${encodeURIComponent(contactId)}/associations/companies/${encodeURIComponent(companyId)}`, [{ associationCategory: 'HUBSPOT_DEFINED', associationTypeId: 1 }], true);
+    },
+
+    /**
+     * When each of the given properties last changed (from HubSpot's property history), for deciding
+     * "newest wins" per field rather than by the whole record's last-modified time.
+     */
+    async propertyTimes(type: HsType, id: string, properties: string[]): Promise<Record<string, number>> {
+      const r = await call<{ results: { id: string; propertiesWithHistory?: Record<string, { timestamp: string }[]> }[] }>(
+        'POST', `/crm/v3/objects/${type}/batch/read`, { properties: [], propertiesWithHistory: properties, inputs: [{ id }] }, true);
+      const out: Record<string, number> = {};
+      for (const [p, history] of Object.entries(r.results[0]?.propertiesWithHistory ?? {})) {
+        const times = history.map((h) => Date.parse(h.timestamp)).filter(Number.isFinite);
+        if (times.length) out[p] = Math.max(...times);
+      }
+      return out;
     },
 
     unassociateCompany(contactId: string, companyId: string) {

@@ -7,16 +7,16 @@ import { Hono } from 'hono';
  * without a HubSpot account. Not a full HubSpot.
  */
 
-type Rec = { id: string; properties: Record<string, string | null>; createdAt: string; updatedAt: string; archived: boolean; archivedAt?: string };
+type Rec = { id: string; properties: Record<string, string | null>; createdAt: string; updatedAt: string; archived: boolean; archivedAt?: string; history?: Record<string, { value: string | null; timestamp: string }[]> };
 type Type = 'contacts' | 'companies';
-export type MockState = { nextId: number; objects: Record<Type, Map<string, Rec>>; assoc: Map<string, Set<string>> };
+export type MockState = { nextId: number; objects: Record<Type, Map<string, Rec>>; assoc: Map<string, Map<string, Set<number>>>; mergedInto: Map<string, string> };
 
 const MODIFIED: Record<Type, string> = { contacts: 'lastmodifieddate', companies: 'hs_lastmodifieddate' };
 const KNOWN: Record<Type, Set<string>> = {
   contacts: new Set(['email', 'firstname', 'lastname', 'phone', 'jobtitle', 'lifecyclestage', 'company', 'website', 'city', 'country', 'hs_lead_status']),
   companies: new Set(['name', 'domain', 'industry', 'city', 'country', 'phone', 'numberofemployees', 'annualrevenue', 'description']),
 };
-const SYSTEM = new Set(['hs_object_id', 'createdate', 'lastmodifieddate', 'hs_lastmodifieddate']);
+const SYSTEM = new Set(['hs_object_id', 'createdate', 'lastmodifieddate', 'hs_lastmodifieddate', 'hs_merged_object_ids']);
 
 export type MockOptions = {
   token: string;
@@ -29,7 +29,7 @@ export type MockOptions = {
 };
 
 export function createMockState(): MockState {
-  return { nextId: 1001, objects: { contacts: new Map(), companies: new Map() }, assoc: new Map() };
+  return { nextId: 1001, objects: { contacts: new Map(), companies: new Map() }, assoc: new Map(), mergedInto: new Map() };
 }
 
 const err = (status: number, message: string, category: string, extra: Record<string, unknown> = {}) =>
@@ -42,7 +42,7 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
   const hits: number[] = [];
   /** Test knobs: make the next N requests fail with this status. */
   // failAfterNext: the next N writes are carried out, but the reply is lost (a 502), like a dropped connection.
-  const chaos = { failNext: 0, status: 500, calls: 0, failAfterNext: 0 };
+  const chaos = { failNext: 0, status: 500, calls: 0, failAfterNext: 0, failCreates: 0 };
 
   const iso = () => new Date(now()).toISOString();
   const view = (r: Rec, props: string[] | undefined) => ({
@@ -76,6 +76,8 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
       // HubSpot stores emails in lower case and treats "" as clearing the value.
       const s = v === null || v === undefined || v === '' ? null : String(v);
       rec.properties[k] = k === 'email' && s ? s.toLowerCase() : s;
+      rec.history ??= {};
+      (rec.history[k] ??= []).unshift({ value: rec.properties[k] ?? null, timestamp: iso() });
     }
     rec.updatedAt = iso();
     rec.properties[MODIFIED[type]] = rec.updatedAt;
@@ -95,6 +97,11 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
       });
     }
     hits.push(t);
+    // failCreates: the next N creates fail with a 500 before anything is created.
+    if (chaos.failCreates > 0 && c.req.method === 'POST' && /^\/crm\/v3\/objects\/[a-z]+$/.test(c.req.path)) {
+      chaos.failCreates--;
+      return err(500, 'Internal error (simulated)', 'INTERNAL_ERROR');
+    }
     if (chaos.failNext > 0) {
       chaos.failNext--;
       return err(chaos.status, 'Internal error (simulated)', 'INTERNAL_ERROR');
@@ -147,10 +154,19 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
   app.post('/crm/v3/objects/:type/batch/read', async (c) => {
     const type = typeParam(c.req.param('type'));
     if (!type) return err(404, 'Unknown object type', 'OBJECT_NOT_FOUND');
-    const body = (await c.req.json()) as { properties?: string[]; inputs: { id: string }[] };
+    const body = (await c.req.json()) as { properties?: string[]; propertiesWithHistory?: string[]; inputs: { id: string }[] };
     if (body.inputs.length > 100) return err(400, 'Batch size limit is 100', 'VALIDATION_ERROR');
-    const results = body.inputs.map((i) => state.objects[type].get(String(i.id))).filter((r): r is Rec => Boolean(r && !r.archived));
-    return c.json({ status: 'COMPLETE', results: results.map((r) => view(r, body.properties)), startedAt: iso(), completedAt: iso() });
+    // A merged-away id reads as the record it was merged into.
+    const results = body.inputs.map((i) => state.objects[type].get(state.mergedInto.get(String(i.id)) ?? String(i.id))).filter((r): r is Rec => Boolean(r && !r.archived));
+    return c.json({
+      status: 'COMPLETE',
+      results: [...new Set(results)].map((r) => ({
+        ...view(r, body.properties),
+        ...(body.propertiesWithHistory?.length ? { propertiesWithHistory: Object.fromEntries(body.propertiesWithHistory.map((p) => [p, r.history?.[p] ?? []])) } : {}),
+      })),
+      startedAt: iso(),
+      completedAt: iso(),
+    });
   });
 
   app.post('/crm/v3/objects/:type', async (c) => {
@@ -190,8 +206,9 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
 
   app.get('/crm/v3/objects/:type/:id', (c) => {
     const type = typeParam(c.req.param('type'));
-    const rec = type ? state.objects[type].get(c.req.param('id')) : undefined;
+    const id = c.req.param('id');
     const archived = c.req.query('archived') === 'true';
+    const rec = type ? state.objects[type].get(archived ? id : (state.mergedInto.get(id) ?? id)) : undefined;
     if (!rec || rec.archived !== archived) return err(404, 'Object not found.  objectId are usually numeric.', 'OBJECT_NOT_FOUND');
     return c.json(view(rec, c.req.query('properties')?.split(',')));
   });
@@ -209,30 +226,54 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
     return c.json({ results: page.map((r) => view(r, c.req.query('properties')?.split(','))), ...next });
   });
 
+  // contact -> company -> association type ids. 279 is the plain contact-to-company association, 1 is "Primary"
+  // (one per contact). Association changes do not bump the contact's last-modified time here (conservative:
+  // Alliesense must not rely on it), so the engine's periodic full reconcile is what picks them up.
+  const links = (contactId: string) => {
+    let m = state.assoc.get(contactId);
+    if (!m) state.assoc.set(contactId, (m = new Map()));
+    return m;
+  };
+  function link(contactId: string, companyId: string, types: number[]) {
+    const m = links(contactId);
+    if (types.includes(1)) for (const t of m.values()) t.delete(1); // a new primary replaces the old one
+    const set = m.get(companyId) ?? new Set<number>([279]);
+    for (const t of types) set.add(t);
+    m.set(companyId, set);
+  }
+
   app.post('/crm/v4/associations/contacts/companies/batch/read', async (c) => {
     const body = (await c.req.json()) as { inputs: { id: string }[] };
     const results = body.inputs
       .map((i) => String(i.id))
-      .filter((id) => state.assoc.has(id) && state.assoc.get(id)!.size > 0)
-      .map((id) => ({ from: { id }, to: [...state.assoc.get(id)!].map((to) => ({ toObjectId: Number(to), associationTypes: [{ category: 'HUBSPOT_DEFINED', typeId: 279, label: null }] })) }));
+      .filter((id) => (state.assoc.get(id)?.size ?? 0) > 0)
+      .map((id) => ({
+        from: { id },
+        to: [...state.assoc.get(id)!].map(([to, types]) => ({
+          toObjectId: Number(to),
+          associationTypes: [...types].map((typeId) => ({ category: 'HUBSPOT_DEFINED', typeId, label: typeId === 1 ? 'Primary' : null })),
+        })),
+      }));
     return c.json({ status: 'COMPLETE', results, startedAt: iso(), completedAt: iso() });
   });
 
-  app.put('/crm/v4/objects/contacts/:id/associations/default/companies/:to', (c) => {
-    const contact = state.objects.contacts.get(c.req.param('id'));
-    const company = state.objects.companies.get(c.req.param('to'));
+  // Two documented forms: .../associations/default/companies/{id} (plain) and .../associations/companies/{id} with labels.
+  const associate = async (c: import('hono').Context, plain: boolean) => {
+    const contact = state.objects.contacts.get(c.req.param('id') ?? '');
+    const company = state.objects.companies.get(c.req.param('to') ?? '');
     if (!contact || !company || contact.archived || company.archived) return err(404, 'Object not found', 'OBJECT_NOT_FOUND');
-    const set = state.assoc.get(contact.id) ?? new Set<string>();
-    set.add(company.id);
-    // Association changes do not bump the contact's last-modified time here (conservative: Alliesense must
-    // not rely on it), so the engine's periodic full reconcile is what picks them up.
-    state.assoc.set(contact.id, set);
+    if (plain) link(contact.id, company.id, [279]);
+    else {
+      const labels = (await c.req.json().catch(() => [])) as { associationCategory: string; associationTypeId: number }[];
+      link(contact.id, company.id, labels.map((l) => l.associationTypeId));
+    }
     return c.json({ status: 'COMPLETE', results: [{ from: { id: contact.id }, to: { id: company.id } }] });
-  });
+  };
+  app.put('/crm/v4/objects/contacts/:id/associations/default/companies/:to', (c) => associate(c, true));
+  app.put('/crm/v4/objects/contacts/:id/associations/companies/:to', (c) => associate(c, false));
 
   app.delete('/crm/v4/objects/contacts/:id/associations/companies/:to', (c) => {
-    const set = state.assoc.get(c.req.param('id'));
-    set?.delete(c.req.param('to'));
+    state.assoc.get(c.req.param('id'))?.delete(c.req.param('to'));
     return new Response(null, { status: 204 });
   });
 
@@ -256,8 +297,22 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
       r.archivedAt = iso();
       r.updatedAt = r.archivedAt;
     },
+    /** Associates the company and makes it the contact's primary company. */
     associate(contactId: string, companyId: string) {
-      state.assoc.set(contactId, new Set([companyId]));
+      link(contactId, companyId, [279, 1]);
+    },
+    /** Adds a further, non-primary company. */
+    addCompany(contactId: string, companyId: string) {
+      link(contactId, companyId, [279]);
+    },
+    /** HubSpot merge: gone disappears; reads of its id return the survivor, which lists gone in hs_merged_object_ids. */
+    merge(type: Type, keepId: string, goneId: string) {
+      const keep = state.objects[type].get(keepId)!;
+      const gone = state.objects[type].get(goneId)!;
+      gone.archived = true;
+      state.mergedInto.set(goneId, keepId);
+      write(type, keep, {});
+      keep.properties.hs_merged_object_ids = [keep.properties.hs_merged_object_ids, goneId].filter(Boolean).join(';');
     },
     get: (type: Type, id: string) => state.objects[type].get(id),
     all: (type: Type) => [...state.objects[type].values()].filter((r) => !r.archived),

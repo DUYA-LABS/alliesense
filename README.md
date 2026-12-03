@@ -10,6 +10,8 @@ Open source, self-hosted, works with any Postgres including Supabase. Built by [
 
 ![Overview: sync health, pending changes, conflicts and problems](docs/screenshots/overview.png)
 
+**[Watch the 24-second demo](docs/media/alliesense-demo.mp4)**
+
 | A conflict, decided and reversible | A record HubSpot rejected, with its reason |
 | --- | --- |
 | ![Conflicts](docs/screenshots/conflicts.png) | ![Problems](docs/screenshots/problems.png) |

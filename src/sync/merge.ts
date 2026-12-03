@@ -26,11 +26,13 @@ export function merge(
   postgres: Values,
   hubspot: Values,
   policy: Policy,
-  times: { postgres: number; hubspot: number },
+  /** When each side last changed: one time for the record, or (HubSpot) a time per field from its property history. */
+  times: { postgres: number; hubspot: number | Record<string, number> },
 ): MergeResult {
   const out: MergeResult = { toPostgres: {}, toHubspot: {}, agreed: {}, conflicts: [] };
-  const winner = (): 'postgres' | 'hubspot' =>
-    policy === 'postgres-wins' ? 'postgres' : policy === 'hubspot-wins' ? 'hubspot' : times.postgres > times.hubspot ? 'postgres' : 'hubspot';
+  const hubspotTime = (f: string) => (typeof times.hubspot === 'number' ? times.hubspot : (times.hubspot[f] ?? 0));
+  const winner = (f: string): 'postgres' | 'hubspot' =>
+    policy === 'postgres-wins' ? 'postgres' : policy === 'hubspot-wins' ? 'hubspot' : times.postgres > hubspotTime(f) ? 'postgres' : 'hubspot';
 
   for (const f of fields) {
     const p = postgres[f] ?? null;
@@ -45,13 +47,13 @@ export function merge(
       if (p === null) take = 'hubspot';
       else if (h === null) take = 'postgres';
       else {
-        take = winner();
+        take = winner(f);
         out.conflicts.push({ field: f, base: null, postgres: p, hubspot: h, winner: take });
       }
     } else if (p === b) take = 'hubspot';
     else if (h === b) take = 'postgres';
     else {
-      take = winner();
+      take = winner(f);
       out.conflicts.push({ field: f, base: b, postgres: p, hubspot: h, winner: take });
     }
     if (take === 'hubspot') out.toPostgres[f] = h;

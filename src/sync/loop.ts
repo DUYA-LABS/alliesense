@@ -1,17 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql } from '../pg/index.js';
-import type { Engine } from './engine.js';
+import type { Engine, Stats } from './engine.js';
 
 export type RunKind = 'pull' | 'push' | 'sweep';
 
 /**
  * Runs the engine on a schedule: push every few seconds, pull every minute, sweep every hour.
- * Runs never overlap, and only one Alliesense process syncs a database at a time (a lease row renewed while
- * running), so a second copy started by mistake waits instead of doubling every write.
+ * - Runs are strictly one at a time (a queue), and a run of a kind already waiting is not queued twice.
+ * - Only one Alliesense process syncs a database: a lease row, renewed every 30 s while a run is going.
+ *   If renewal fails (another process took over after a long stall), the run is stopped at its next step.
  */
 export function createSyncer(sql: Sql, engine: Engine | null, every: { pushSeconds: number; pollSeconds: number; sweepMinutes: number }) {
   const me = randomUUID();
-  let busy: Promise<unknown> | null = null;
+  let tail: Promise<unknown> = Promise.resolve();
+  const waiting = new Map<RunKind, Promise<Stats | null>>();
   let stopped = false;
   const timers: NodeJS.Timeout[] = [];
   let lastError: string | null = null;
@@ -29,27 +31,36 @@ export function createSyncer(sql: Sql, engine: Engine | null, every: { pushSecon
     return holdsLease;
   }
 
-  async function run(kind: RunKind) {
+  async function execute(kind: RunKind): Promise<Stats | null> {
     if (!engine || stopped) return null;
-    if (busy) await busy.catch(() => {});
-    const task = (async () => {
-      if (!(await lease())) return null;
-      try {
-        const stats = await engine.run(kind);
-        lastError = null;
-        return stats;
-      } catch (e) {
-        lastError = `${kind}: ${e instanceof Error ? e.message : String(e)}`;
-        console.error(`Sync ${kind} failed:`, lastError);
-        return null;
-      }
-    })();
-    busy = task;
+    if (!(await lease())) return null;
+    let lost = false;
+    const renew = setInterval(() => {
+      lease().then((ok) => (lost ||= !ok)).catch(() => (lost = true));
+    }, 30_000);
     try {
-      return await task;
+      const stats = await engine.run(kind, () => lost);
+      lastError = null;
+      return stats;
+    } catch (e) {
+      lastError = `${kind}: ${e instanceof Error ? e.message : String(e)}`;
+      console.error(`Sync ${kind} failed:`, lastError);
+      return null;
     } finally {
-      if (busy === task) busy = null;
+      clearInterval(renew);
     }
+  }
+
+  function run(kind: RunKind): Promise<Stats | null> {
+    const queued = waiting.get(kind);
+    if (queued) return queued; // the same kind is already waiting: it will cover this request too
+    const p = tail.then(() => {
+      waiting.delete(kind);
+      return execute(kind);
+    });
+    waiting.set(kind, p);
+    tail = p.catch(() => {});
+    return p;
   }
 
   return {
@@ -63,6 +74,13 @@ export function createSyncer(sql: Sql, engine: Engine | null, every: { pushSecon
       return holdsLease;
     },
     run,
+    /** Reconciles one HubSpot record now, in turn with the other runs. */
+    reconcileHubspot(object: string, hubspotId: string) {
+      if (!engine) return Promise.resolve(null);
+      const p = tail.then(() => engine.reconcileHubspot(object, hubspotId));
+      tail = p.catch(() => {});
+      return p;
+    },
     start() {
       if (!engine) return;
       void run('pull').then(() => run('push'));
@@ -74,7 +92,7 @@ export function createSyncer(sql: Sql, engine: Engine | null, every: { pushSecon
     async stop() {
       stopped = true;
       for (const t of timers) clearInterval(t);
-      await busy?.catch(() => {});
+      await tail;
       if (holdsLease) await sql.query('DELETE FROM alliesense.lease WHERE holder = $1', [me]).catch(() => {});
     },
   };

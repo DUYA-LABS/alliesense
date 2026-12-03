@@ -76,20 +76,22 @@ try {
   const contacts = await api('GET', '/records/contacts?q=grace');
   const grace = contacts.records[0];
   const hs = (await api('GET', '/simulator/contacts')).records.find((r) => r.properties.email.startsWith('grace'));
-  await api('PATCH', `/demo/postgres/contacts/${grace.id}`, { values: { job_title: 'CFO' } });
-  await new Promise((r) => setTimeout(r, 1200));
-  await api('PATCH', `/simulator/contacts/${hs.id}`, { properties: { jobtitle: 'Chief Financial Officer' } });
+  // Back to back (the demo syncs every few seconds): HubSpot first, then Postgres, so Postgres is newer.
+  await Promise.all([
+    api('PATCH', `/simulator/contacts/${hs.id}`, { properties: { jobtitle: 'Chief Financial Officer' } }).then(() => api('PATCH', `/demo/postgres/contacts/${grace.id}`, { values: { job_title: 'CFO' } })),
+  ]);
   await syncNow();
   await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Conflicts', exact: true }).click();
   await page.locator('.conflicts li').first().waitFor({ timeout: 15000 });
   const conflict = await page.locator('.conflicts li').first().innerText();
-  check('the same field changed on both sides shows as a conflict with both values', /CFO/.test(conflict) && /Chief Financial Officer/.test(conflict) && /HubSpot won/.test(conflict));
+  check('the same field changed on both sides shows as a conflict with both values', /CFO/.test(conflict) && /Chief Financial Officer/.test(conflict) && /Postgres won/.test(conflict));
   await shot('conflicts');
-  await page.getByRole('button', { name: /Use Postgres's value/ }).click();
+  await page.getByRole('button', { name: /Use HubSpot's value/ }).click();
   await page.getByText(/Reversed/).waitFor();
   await syncNow();
   const after = (await api('GET', '/simulator/contacts')).records.find((r) => r.id === hs.id);
-  check('reversing a conflict puts the other value on both sides', after.properties.jobtitle === 'CFO');
+  const pgAfter = (await api('GET', '/records/contacts?q=grace')).records[0];
+  check('reversing a conflict puts the other value on both sides', after.properties.jobtitle === 'Chief Financial Officer' && pgAfter.job_title === 'Chief Financial Officer');
 
   // A value HubSpot rejects: shown as a problem, fixed by correcting the row.
   const leo = (await api('GET', '/records/contacts?q=leo')).records[0];

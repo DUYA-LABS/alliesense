@@ -21,6 +21,7 @@ export async function world(opts: { policy?: Policy; propagateDeletes?: boolean;
     fetch: ((url: string, init: RequestInit) => mock.app.request(url, init)) as unknown as typeof fetch,
     sleep: async (ms) => void sleeps.push(ms),
     maxPerTenSeconds: 100_000,
+    maxSearchesPerSecond: 100_000,
   });
   // With TEST_DATABASE_URL (CI), every test runs against a real Postgres server, starting from empty schemas.
   const sql = process.env.TEST_DATABASE_URL ? await realPostgres(process.env.TEST_DATABASE_URL) : fromPglite(new PGlite());

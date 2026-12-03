@@ -124,7 +124,12 @@ apiRoutes.post('/failures/:id/:action', requireUser('owner'), async (c) => {
   if (!r.length) throw new HttpError(404, 'Failure not found or already resolved');
   // A retry needs something in the outbox: re-queue the row (a parked create, for instance).
   const row = r[0] as { object: string; row_id: string | null };
-  if (action === 'retry' && row.row_id) await sql.query("INSERT INTO alliesense.outbox (object, row_id, op) VALUES ($1, $2, 'UPDATE')", [row.object, row.row_id]);
+  if (action === 'retry' && row.row_id) {
+    // The message for an unconfirmed create without an email/domain asks the owner to check HubSpot first;
+    // retrying is their go-ahead to create it.
+    await sql.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [row.object, row.row_id]);
+    await sql.query("INSERT INTO alliesense.outbox (object, row_id, op) VALUES ($1, $2, 'UPDATE')", [row.object, row.row_id]);
+  }
   audit(c.var.deps.db, c.var.user.id, `failure.${action}`, 'failure', id);
   return c.json({ ok: true });
 });
@@ -139,8 +144,7 @@ apiRoutes.post('/deletions/:id/bring-back', requireUser('owner'), async (c) => {
   const r = await c.var.deps.sql.query<{ object: string; hubspot_id: string }>(
     "UPDATE alliesense.deletions SET cleared_at = clock_timestamp() WHERE id = $1 AND side = 'postgres' AND NOT propagated AND cleared_at IS NULL RETURNING object, hubspot_id", [id]);
   if (!r.length) throw new HttpError(404, 'Nothing to bring back');
-  // The record is imported on the next pull only if HubSpot changes it; reset the cursor so it comes now.
-  await c.var.deps.sql.query('UPDATE alliesense.cursors SET since = NULL WHERE object = $1', [r[0]!.object]);
+  await c.var.deps.syncer.reconcileHubspot(r[0]!.object, r[0]!.hubspot_id);
   audit(c.var.deps.db, c.var.user.id, 'deletion.bring-back', 'deletion', id);
   return c.json({ ok: true });
 });

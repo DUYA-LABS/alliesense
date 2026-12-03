@@ -38,7 +38,7 @@ describe('HubSpot to Postgres', () => {
     expect((await w.q<{ job_title: string }>('select job_title from crm.contacts'))[0]!.job_title).toBe('Engineer');
     w.clock.advance(60_000);
     w.ui.archive('contacts', id);
-    await w.engine.pull();
+    await w.engine.sweep(); // archived records are found by the sweep (search does not return them)
     const [row] = await w.q<{ hubspot_archived_at: string | null }>('select hubspot_archived_at from crm.contacts');
     expect(row!.hubspot_archived_at).not.toBeNull(); // recorded, not deleted (deletes do not propagate by default)
     expect((await w.q('select side, propagated from alliesense.deletions'))).toEqual([{ side: 'hubspot', propagated: false }]);
@@ -116,7 +116,8 @@ describe('Postgres to HubSpot', () => {
     await w.q("insert into crm.contacts (email, company_id) select 'ada@acme.com', id from crm.companies");
     await w.engine.push();
     const contact = w.ui.all('contacts')[0]!;
-    expect([...(w.state.assoc.get(contact.id) ?? [])]).toEqual([acme]);
+    expect([...(w.state.assoc.get(contact.id)?.keys() ?? [])]).toEqual([acme]);
+    expect([...w.state.assoc.get(contact.id)!.get(acme)!]).toContain(1); // set as the primary company
   });
 
   it('a delete in Postgres is recorded but not copied by default, and the record is not imported again', async () => {
@@ -230,5 +231,140 @@ describe('untrusted text in HubSpot errors', () => {
     expect((await w.q<Contact>('select hubspot_id from crm.contacts where email like $1', ['bad%']))[0]!.hubspot_id).toBeNull();
     expect(w.ui.get('contacts', victim)!.properties.firstname).toBe('Victim');
     expect((await w.q<{ status: string }>('select status from alliesense.failures'))[0]!.status).toBe('parked');
+  });
+});
+
+describe('review fixes', () => {
+  it('two pushes at once create a new company only once', async () => {
+    const w = await world();
+    await w.q("insert into crm.companies (name, domain) values ('Acme', 'acme.com')");
+    await Promise.all([w.engine.push(), w.engine.push()]);
+    w.clock.advance(10 * 60_000);
+    await w.engine.push();
+    await w.engine.pull();
+    expect(w.ui.all('companies')).toHaveLength(1);
+    expect((await w.q<{ n: number }>('select count(*)::int n from crm.companies'))[0]!.n).toBe(1);
+  });
+
+  it('the sync loop runs one thing at a time, and does not pile up repeats', async () => {
+    const { createSyncer } = await import('../src/sync/loop.js');
+    const w = await world();
+    let running = 0;
+    let most = 0;
+    let calls = 0;
+    const slow = { ...w.engine, run: async () => { calls++; running++; most = Math.max(most, running); await new Promise((r) => setTimeout(r, 30)); running--; return { toPostgres: 0, toHubspot: 0, created: 0, conflicts: 0, failed: 0 }; } };
+    const s = createSyncer(w.sql, slow as never, { pushSeconds: 3, pollSeconds: 60, sweepMinutes: 60 });
+    await Promise.all([s.run('pull'), s.run('push'), s.run('push'), s.run('push'), s.run('sweep')]);
+    expect(most).toBe(1);
+    expect(calls).toBeLessThanOrEqual(4); // the queued pushes collapse into one
+  });
+
+  it('a create that failed before HubSpot made it is created later, once', async () => {
+    const w = await world();
+    await w.q("insert into crm.contacts (email) values ('late@acme.com')");
+    w.mock.chaos.failCreates = 1; // a 500 on the create: the outcome is unknown, and here nothing was created
+    await w.engine.push();
+    expect(w.ui.all('contacts')).toHaveLength(0);
+    w.clock.advance(70_000);
+    await w.engine.push(); // too early to retry: stays queued, not silently dropped
+    expect((await w.q('select 1 from alliesense.outbox')).length).toBeGreaterThan(0);
+    w.clock.advance(5 * 60_000);
+    await w.engine.push();
+    expect(w.ui.all('contacts').map((c) => c.properties.email)).toEqual(['late@acme.com']);
+    expect((await w.q<{ hubspot_id: string | null }>('select hubspot_id from crm.contacts'))[0]!.hubspot_id).not.toBeNull();
+  });
+
+  it('a pull imports every record even when its own updates reorder HubSpot\'s results', async () => {
+    const w = await world();
+    for (let i = 0; i < 250; i++) {
+      w.clock.advance(1000);
+      w.ui.create('contacts', { email: `p${i}@acme.com` });
+    }
+    // Unlinked Postgres twins for the first 60: linking fills their phone in HubSpot, moving them to the end.
+    for (let i = 0; i < 60; i++) await w.q('insert into crm.contacts (email, phone) values ($1, $2)', [`p${i}@acme.com`, `+1 555 ${i}`]);
+    await w.q('delete from alliesense.outbox');
+    await w.engine.pull();
+    expect((await w.q<{ n: number }>('select count(*)::int n from crm.contacts')).at(0)!.n).toBe(250);
+    expect((await w.q<{ n: number }>('select count(*)::int n from crm.contacts where hubspot_id is null')).at(0)!.n).toBe(0);
+  });
+
+  it('a HubSpot record that failed to import is retried by a later pull', async () => {
+    const w = await world();
+    await w.q("alter table crm.contacts add constraint no_bad check (first_name is distinct from 'Bad')");
+    w.ui.create('contacts', { email: 'bad@acme.com', firstname: 'Bad' });
+    await w.engine.pull();
+    expect(await w.q('select * from crm.contacts')).toEqual([]);
+    expect((await w.q<{ status: string; hubspot_id: string }>('select status, hubspot_id from alliesense.failures'))[0]!.status).toBe('retrying');
+    await w.q('alter table crm.contacts drop constraint no_bad');
+    w.clock.advance(10 * 60_000);
+    await w.engine.pull();
+    expect((await w.q<{ email: string }>('select email from crm.contacts'))[0]!.email).toBe('bad@acme.com');
+  });
+
+  it('a conflict Postgres won is recorded even if the Postgres half of the round fails', async () => {
+    const w = await world();
+    const id = w.ui.create('contacts', { email: 'ada@acme.com', jobtitle: 'Engineer', firstname: 'Ada' });
+    await w.engine.pull();
+    w.ui.update('contacts', id, { jobtitle: 'CTO', firstname: 'Bad' }); // HubSpot's job title change is older...
+    await w.q("update crm.contacts set job_title = 'Head of Engineering'"); // ...than this one
+    await w.q("alter table crm.contacts add constraint no_bad check (first_name is distinct from 'Bad')");
+    await w.engine.push();
+    expect(w.ui.get('contacts', id)!.properties.jobtitle).toBe('Head of Engineering');
+    expect(await w.q('select field, hubspot_value, winner from alliesense.conflicts')).toEqual([{ field: 'jobtitle', hubspot_value: 'CTO', winner: 'postgres' }]);
+  });
+
+  it('a contact with several companies keeps the company the app chose', async () => {
+    const w = await world();
+    const a = w.ui.create('companies', { name: 'A', domain: 'a.com' });
+    const b = w.ui.create('companies', { name: 'B', domain: 'b.com' });
+    const c = w.ui.create('companies', { name: 'C', domain: 'c.com' });
+    const ct = w.ui.create('contacts', { email: 'x@a.com' });
+    w.ui.associate(ct, a);
+    w.ui.addCompany(ct, b);
+    await w.engine.pull();
+    expect(await w.q('select co.name from crm.contacts x join crm.companies co on co.id = x.company_id')).toEqual([{ name: 'A' }]);
+    await w.q("update crm.contacts set company_id = (select id from crm.companies where name = 'C')");
+    await w.engine.push();
+    await w.engine.sweep();
+    expect(await w.q('select co.name from crm.contacts x join crm.companies co on co.id = x.company_id')).toEqual([{ name: 'C' }]);
+    expect([...w.state.assoc.get(ct)!.entries()].find(([, t]) => t.has(1))![0]).toBe(c);
+    expect(await w.q('select * from alliesense.conflicts')).toEqual([]);
+  });
+
+  it('a row deleted in Postgres is not brought back by a pull that runs before the push', async () => {
+    const w = await world();
+    const id = w.ui.create('contacts', { email: 'ada@acme.com' });
+    await w.engine.pull();
+    await w.q('delete from crm.contacts');
+    w.clock.advance(60_000);
+    w.ui.update('contacts', id, { firstname: 'Ada' });
+    await w.engine.pull(); // before any push
+    expect(await w.q('select * from crm.contacts')).toEqual([]);
+  });
+
+  it('"newest wins" uses when the field changed in HubSpot, not when the record last changed', async () => {
+    const w = await world();
+    const id = w.ui.create('contacts', { email: 'ada@acme.com', jobtitle: 'Engineer' });
+    await w.engine.pull();
+    w.ui.update('contacts', id, { jobtitle: 'CTO' }); // older than the Postgres change below
+    await w.q("update crm.contacts set job_title = 'Head of Engineering'");
+    w.clock.advance(5 * 60_000);
+    w.ui.update('contacts', id, { phone: '+1 555 0100' }); // makes the record newer, but not its job title
+    await w.engine.push();
+    expect(w.ui.get('contacts', id)!.properties.jobtitle).toBe('Head of Engineering');
+    expect((await w.q<{ winner: string }>('select winner from alliesense.conflicts'))[0]!.winner).toBe('postgres');
+  });
+
+  it('follows a record HubSpot merged into another, without a duplicate row', async () => {
+    const w = await world();
+    const gone = w.ui.create('contacts', { email: 'ada@old.com', firstname: 'Ada' });
+    await w.engine.pull();
+    w.clock.advance(60_000);
+    const keep = w.ui.create('contacts', { email: 'ada@new.com', firstname: 'Ada' });
+    w.ui.merge('contacts', keep, gone);
+    await w.engine.sweep();
+    await w.engine.pull();
+    const rows = await w.q<{ hubspot_id: string; email: string }>('select hubspot_id, email from crm.contacts');
+    expect(rows).toEqual([{ hubspot_id: keep, email: 'ada@new.com' }]);
   });
 });

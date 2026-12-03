@@ -127,6 +127,10 @@ BEGIN
   IF TG_OP = 'UPDATE' AND (to_jsonb(NEW) - 'updated_at' - 'local_changed_at') = (to_jsonb(OLD) - 'updated_at' - 'local_changed_at') THEN RETURN NULL; END IF;
   IF TG_OP = 'DELETE' THEN
     INSERT INTO alliesense.outbox (object, row_id, hubspot_id, op) VALUES (TG_TABLE_NAME, OLD.id, OLD.hubspot_id, 'DELETE');
+    -- The tombstone is written now, so a pull that runs before the push cannot import the record again.
+    IF OLD.hubspot_id IS NOT NULL THEN
+      INSERT INTO alliesense.deletions (object, row_id, hubspot_id, side, propagated) VALUES (TG_TABLE_NAME, OLD.id, OLD.hubspot_id, 'postgres', false);
+    END IF;
   ELSE
     INSERT INTO alliesense.outbox (object, row_id, hubspot_id, op) VALUES (TG_TABLE_NAME, NEW.id, NEW.hubspot_id, TG_OP);
   END IF;
