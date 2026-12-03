@@ -120,6 +120,10 @@ response shapes. Testing against a live HubSpot portal is the step left to you.
 
 Version 0.1: contacts and companies.
 
+Known limit: a company with no domain (or a contact with no email) whose create reply was lost cannot be
+looked up afterwards. It is parked for you to check rather than created twice, but if HubSpot did create it, it
+can appear as a second Postgres row until you delete one.
+
 Not done yet:
 - deals and custom objects
 - HubSpot webhooks (polling covers it for now)
