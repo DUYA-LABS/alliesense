@@ -86,7 +86,9 @@ export function createHubSpot(opts: HubSpotOptions) {
       }
       if (!res.ok) {
         const message = typeof json?.message === 'string' ? json.message : `HubSpot answered ${res.status}`;
-        const existing = /Existing ID: ?(\d+)/i.exec(message)?.[1] ?? null;
+        // Only HubSpot's own duplicate-record conflict, in its exact wording, names an existing record. Other messages
+        // can repeat values a user typed (an "email" containing "Existing ID: 999"), so they are never read for ids.
+        const existing = res.status === 409 && json?.category === 'CONFLICT' ? (/^Contact already exists\. Existing ID: (\d+)$/.exec(message)?.[1] ?? null) : null;
         if (res.status === 401 || res.status === 403) throw new HubSpotError(`HubSpot refused the token (${res.status}): check HUBSPOT_TOKEN and its scopes`, res.status, false, (json?.category as string) ?? null);
         throw new HubSpotError(message.split(opts.token).join('[token]'), res.status, false, (json?.category as string) ?? null, existing);
       }

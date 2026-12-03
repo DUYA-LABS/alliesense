@@ -73,6 +73,7 @@ const SYNC_TABLES = [
   reviewed_at timestamptz,
   reviewed_by text
 );`,
+  `ALTER TABLE alliesense.conflicts ADD COLUMN IF NOT EXISTS decision text;`,
   `CREATE TABLE IF NOT EXISTS alliesense.failures (
   id bigserial PRIMARY KEY,
   object text NOT NULL,
@@ -110,6 +111,8 @@ const SYNC_TABLES = [
   conflicts int NOT NULL DEFAULT 0,
   error text
 );`,
+  // Only one Alliesense process syncs a database at a time.
+  `CREATE TABLE IF NOT EXISTS alliesense.lease (id int PRIMARY KEY CHECK (id = 1), holder text NOT NULL, until timestamptz NOT NULL);`,
   `CREATE OR REPLACE FUNCTION alliesense.touch() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   NEW.updated_at := clock_timestamp();

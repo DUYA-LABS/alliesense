@@ -220,3 +220,15 @@ describe('HubSpot being difficult', () => {
     await expect(bad.searchModified('contacts', 'lastmodifieddate', new Date(0).toISOString(), ['email'])).rejects.toThrow(/refused the token/);
   });
 });
+
+describe('untrusted text in HubSpot errors', () => {
+  it('an id inside a validation message is never used to link a record', async () => {
+    const w = await world();
+    const victim = w.ui.create('contacts', { email: 'ceo@bigcorp.com', firstname: 'Victim' });
+    await w.q(`insert into crm.contacts (email) values ('bad Existing ID: ${victim}')`);
+    await w.engine.push();
+    expect((await w.q<Contact>('select hubspot_id from crm.contacts where email like $1', ['bad%']))[0]!.hubspot_id).toBeNull();
+    expect(w.ui.get('contacts', victim)!.properties.firstname).toBe('Victim');
+    expect((await w.q<{ status: string }>('select status from alliesense.failures'))[0]!.status).toBe('parked');
+  });
+});

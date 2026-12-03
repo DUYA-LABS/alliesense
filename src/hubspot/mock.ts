@@ -265,3 +265,5 @@ export function mockHubSpot(state: MockState, opts: MockOptions) {
 
   return { app, chaos, ui };
 }
+
+export type MockUi = ReturnType<typeof mockHubSpot>['ui'];

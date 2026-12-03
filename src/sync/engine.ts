@@ -203,7 +203,8 @@ export function createEngine(deps: EngineDeps) {
     } catch (e) {
       if (e instanceof HubSpotError && e.existingId) {
         const [existing] = await hs.batchRead(o.hubspotType, [e.existingId], props(o));
-        if (existing) return link(o, row, existing, undefined, stats);
+        // Link only to a record that really has the same email or domain as this row.
+        if (existing && key && norm(o, o.matchProperty, existing.properties[o.matchProperty]) === key) return link(o, row, existing, undefined, stats);
       }
       if (e instanceof HubSpotError && !e.unknownOutcome) await sql.query('DELETE FROM alliesense.pending_create WHERE object = $1 AND row_id = $2', [o.name, row.id]);
       throw e; // unknown outcome keeps the pending marker, so the retry looks before creating
