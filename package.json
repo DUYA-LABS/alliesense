@@ -1,0 +1,25 @@
+{
+  "name": "alliesense",
+  "version": "0.1.0",
+  "description": "Two-way sync between HubSpot and Postgres (Supabase or any Postgres): field-level merge, no duplicates, no silent overwrites. Self-hosted, open source.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.13"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^4.13.23",
+    "pg": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

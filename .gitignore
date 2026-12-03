@@ -1,0 +1,15 @@
+node_modules/
+dist/
+web/dist/
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+coverage/
+.playwright/
+bench-results/
+data-*/
+journey-failure.png
+journey-failure.png
+data-*/
